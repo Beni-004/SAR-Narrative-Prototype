@@ -8,9 +8,14 @@ import requests
 from typing import Dict, Any
 from config import (
     OLLAMA_BASE_URL, OLLAMA_MODEL, USE_TEMPLATE_FALLBACK,
-    CURRENCY_SYMBOL, HOSTING_ENVIRONMENTS
+    CURRENCY_SYMBOL, HOSTING_ENVIRONMENTS, RAG_ENABLED
 )
 from engine.audit import AuditTrail
+try:
+    from engine.rag import get_rag_pipeline, RAG_DEPENDENCIES_AVAILABLE
+except ImportError:
+    get_rag_pipeline = None
+    RAG_DEPENDENCIES_AVAILABLE = False
 
 
 SYSTEM_PROMPT = """You are an expert compliance analyst specializing in writing Suspicious Activity Reports (SARs) for financial institutions. You must:
@@ -30,8 +35,9 @@ IMPORTANT: Your output scope is LIMITED to SAR narrative generation. Do not prov
 
 
 def _build_prompt(customer: dict, transactions: list, analysis: dict,
-                  alert: dict, environment: str = "on-premises") -> str:
-    """Build the full prompt for the LLM."""
+                  alert: dict, environment: str = "on-premises",
+                  rag_context: str = "") -> str:
+    """Build the full prompt for the LLM, optionally augmented with RAG context."""
     env_context = HOSTING_ENVIRONMENTS.get(environment, HOSTING_ENVIRONMENTS["on-premises"])
 
     # Transaction summary
@@ -76,8 +82,16 @@ TRANSACTION SUMMARY:
             f"{t.get('counterparty_name', 'Unknown')}{intl_flag}\n"
         )
 
-    prompt = f"""Generate a complete SAR narrative report based on the following case data.
+    # Inject RAG context if available
+    rag_block = ""
+    if rag_context:
+        rag_block = f"""\n{rag_context}\n
+IMPORTANT: Use the regulatory references and typology descriptions above to enrich your
+narrative with precise regulatory language, correct typology classifications, and
+applicable reporting requirements. Cite specific regulations where relevant.\n"""
 
+    prompt = f"""Generate a complete SAR narrative report based on the following case data.
+{rag_block}
 SUBJECT INFORMATION:
 - Customer ID: {customer.get('customer_id', 'N/A')}
 - Name: {customer.get('full_name', 'N/A')}
@@ -159,7 +173,7 @@ def generate_with_template(customer: dict, transactions: list,
 
     narrative = f"""SUSPICIOUS ACTIVITY REPORT (SAR)
 {'='*60}
-Generated: {datetime.datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
+Generated: {datetime.datetime.now(datetime.UTC).strftime('%Y-%m-%d %H:%M UTC')}
 Alert Reference: {alert.get('alert_id', 'N/A')}
 
 1. SUBJECT IDENTIFICATION AND ACCOUNT INFORMATION
@@ -281,7 +295,45 @@ class NarrativeGenerator:
         env_context = HOSTING_ENVIRONMENTS.get(environment, HOSTING_ENVIRONMENTS["on-premises"])
         system = SYSTEM_PROMPT.format(environment_context=json.dumps(env_context))
 
-        prompt = _build_prompt(customer, transactions, analysis, alert, environment)
+        # --- RAG Retrieval ---
+        rag_context = ""
+        rag_chunks_used = 0
+        if RAG_ENABLED and RAG_DEPENDENCIES_AVAILABLE:
+            try:
+                rag = get_rag_pipeline()
+                rag_context = rag.retrieve_for_case(
+                    customer, transactions, analysis, alert
+                )
+                # Count chunks for audit
+                rag_chunks_used = rag_context.count("[Reference ") if rag_context else 0
+
+                self.audit.log(
+                    action="rag_context_retrieved",
+                    category="generation",
+                    details={
+                        "chunks_retrieved": rag_chunks_used,
+                        "context_length": len(rag_context),
+                        "rag_enabled": True,
+                    },
+                    reasoning=f"Retrieved {rag_chunks_used} knowledge-base chunks "
+                              f"({len(rag_context)} chars) via RAG pipeline to augment prompt",
+                    component="rag_pipeline",
+                    alert_id=alert.get("alert_id"),
+                )
+            except Exception as e:
+                self.audit.log(
+                    action="rag_retrieval_failed",
+                    category="generation",
+                    details={"error": str(e)},
+                    reasoning=f"RAG retrieval failed: {e}. Proceeding without RAG context.",
+                    component="rag_pipeline",
+                    alert_id=alert.get("alert_id"),
+                )
+
+        prompt = _build_prompt(
+            customer, transactions, analysis, alert, environment,
+            rag_context=rag_context,
+        )
 
         # Log the generation attempt
         self.audit.log(
@@ -291,8 +343,11 @@ class NarrativeGenerator:
                 "environment": environment,
                 "transaction_count": len(transactions),
                 "patterns_detected": len(analysis.get("patterns_detected", [])),
+                "rag_augmented": bool(rag_context),
+                "rag_chunks": rag_chunks_used,
             },
-            reasoning="Starting narrative generation with available LLM backend",
+            reasoning=f"Starting narrative generation with available LLM backend"
+                      f"{' (RAG-augmented)' if rag_context else ''}",
             component="narrative_generator",
             alert_id=alert.get("alert_id"),
         )
@@ -314,6 +369,8 @@ class NarrativeGenerator:
                 "method": "ollama",
                 "prompt_length": len(prompt),
                 "narrative_length": len(narrative),
+                "rag_augmented": bool(rag_context),
+                "rag_chunks": rag_chunks_used,
             }
 
         # Fallback to template
@@ -342,6 +399,8 @@ class NarrativeGenerator:
                 "method": "template",
                 "prompt_length": 0,
                 "narrative_length": len(narrative),
+                "rag_augmented": False,
+                "rag_chunks": 0,
             }
 
         return {
@@ -350,4 +409,6 @@ class NarrativeGenerator:
             "method": "error",
             "prompt_length": len(prompt),
             "narrative_length": 0,
+            "rag_augmented": False,
+            "rag_chunks": 0,
         }

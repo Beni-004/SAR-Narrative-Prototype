@@ -20,7 +20,7 @@ class User(Base):
     full_name = Column(String(200), nullable=False)
     role = Column(String(50), nullable=False, default="analyst")
     is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.UTC))
 
 
 class Customer(Base):
@@ -42,7 +42,7 @@ class Customer(Base):
     onboarding_date = Column(DateTime)
     source_of_funds = Column(String(200))
     expected_monthly_turnover = Column(Float, default=0)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.UTC))
 
     accounts = relationship("Account", back_populates="customer")
 
@@ -94,7 +94,7 @@ class Alert(Base):
     alert_id = Column(String(50), unique=True, nullable=False)
     customer_id = Column(String(50), ForeignKey("customers.customer_id"), nullable=False)
     alert_type = Column(String(100), nullable=False)
-    alert_date = Column(DateTime, default=datetime.datetime.utcnow)
+    alert_date = Column(DateTime, default=lambda: datetime.datetime.now(datetime.UTC))
     severity = Column(String(20), default="Medium")  # Low, Medium, High, Critical
     description = Column(Text)
     status = Column(String(30), default="Open")  # Open, Under Review, Escalated, Closed
@@ -113,7 +113,7 @@ class SARReport(Base):
     customer_id = Column(String(50), ForeignKey("customers.customer_id"), nullable=False)
     status = Column(String(30), default="Draft")  # Draft, Under Review, Approved, Filed, Rejected
     narrative = Column(Text)
-    generated_at = Column(DateTime, default=datetime.datetime.utcnow)
+    generated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.UTC))
     generated_by = Column(String(100))  # User or "system"
     edited_by = Column(String(100))
     edited_at = Column(DateTime)
@@ -135,7 +135,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    timestamp = Column(DateTime, default=lambda: datetime.datetime.now(datetime.UTC), nullable=False)
     sar_id = Column(String(50), nullable=True)
     alert_id = Column(String(50), nullable=True)
     user = Column(String(100), nullable=False)

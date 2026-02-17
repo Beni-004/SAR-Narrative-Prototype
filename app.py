@@ -14,14 +14,18 @@ from utils.rbac import create_default_users, authenticate, check_permission
 from engine.audit import AuditTrail
 from engine.analysis import AnalysisEngine
 from engine.narrative import NarrativeGenerator
+try:
+    from engine.rag import get_rag_pipeline, RAG_DEPENDENCIES_AVAILABLE
+except ImportError:
+    get_rag_pipeline = None
+    RAG_DEPENDENCIES_AVAILABLE = False
 from database.db import SessionLocal
 from database.models import SARReport, AuditLog, Alert
-from config import APP_TITLE, APP_VERSION, HOSTING_ENVIRONMENTS, CURRENCY_SYMBOL
+from config import APP_TITLE, APP_VERSION, HOSTING_ENVIRONMENTS, CURRENCY_SYMBOL, RAG_ENABLED
 
 # Page config
 st.set_page_config(
     page_title=APP_TITLE,
-    page_icon="🔍",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -32,6 +36,7 @@ def initialize():
     init_db()
     seed_result = seed_database()
     create_default_users()
+    # RAG index is built lazily on first generation or via Settings page
     return seed_result
 
 init_result = initialize()
@@ -50,13 +55,11 @@ if "audit_entries" not in st.session_state:
 
 # ==================== LOGIN ====================
 def show_login():
-    st.title(f"🔍 {APP_TITLE}")
-    st.caption(f"v{APP_VERSION} | Prototype")
-    st.markdown("---")
+    st.title(APP_TITLE)
+    st.caption(f"v{APP_VERSION}")
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
-        st.subheader("Login")
         with st.form("login_form"):
             username = st.text_input("Username")
             password = st.text_input("Password", type="password")
@@ -71,37 +74,25 @@ def show_login():
                 else:
                     st.error("Invalid credentials.")
 
-        st.markdown("---")
-        st.markdown("**Demo Credentials:**")
-        creds = {
-            "analyst1 / analyst123": "Analyst (generate, edit)",
-            "senior1 / senior123": "Senior Analyst (+ approve)",
-            "officer1 / officer123": "Compliance Officer (full access)",
-            "auditor1 / auditor123": "Auditor (view-only)",
-        }
-        for cred, desc in creds.items():
-            st.text(f"  {cred}  →  {desc}")
+        with st.expander("Demo credentials"):
+            st.code("analyst1 / analyst123\nsenior1 / senior123\nofficer1 / officer123\nauditor1 / auditor123")
 
 
 # ==================== SIDEBAR ====================
 def show_sidebar():
     with st.sidebar:
-        st.markdown(f"### 🔍 {APP_TITLE}")
-        st.caption(f"v{APP_VERSION}")
-        st.markdown("---")
+        st.markdown(f"### {APP_TITLE}")
 
         user = st.session_state.user
-        st.markdown(f"**User:** {user['full_name']}")
-        st.markdown(f"**Role:** {user['role'].replace('_', ' ').title()}")
+        st.caption(f"{user['full_name']} — {user['role'].replace('_', ' ').title()}")
 
-        st.markdown("---")
         page = st.radio("Navigation", [
-            "📋 Alert Queue",
-            "📝 Generate SAR",
-            "📑 SAR Reports",
-            "📊 Audit Trail",
-            "⚙️ Settings",
-        ])
+            "Alert Queue",
+            "Generate SAR",
+            "SAR Reports",
+            "Audit Trail",
+            "Settings",
+        ], label_visibility="collapsed")
 
         st.markdown("---")
         if st.button("Logout", use_container_width=True):
@@ -115,8 +106,7 @@ def show_sidebar():
 
 # ==================== ALERT QUEUE PAGE ====================
 def page_alert_queue():
-    st.header("📋 Alert Queue")
-    st.markdown("Active transaction alerts requiring SAR review.")
+    st.header("Alert Queue")
 
     alerts = get_all_alerts()
     if not alerts:
@@ -124,14 +114,9 @@ def page_alert_queue():
         return
 
     for alert in alerts:
-        severity_colors = {
-            "Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"
-        }
-        icon = severity_colors.get(alert["severity"], "⚪")
-
         with st.expander(
-            f"{icon} {alert['alert_id']} | {alert['alert_type']} | "
-            f"Severity: {alert['severity']} | Status: {alert['status']}"
+            f"{alert['alert_id']} — {alert['alert_type']} | "
+            f"{alert['severity']} | {alert['status']}"
         ):
             col1, col2 = st.columns(2)
             with col1:
@@ -147,13 +132,13 @@ def page_alert_queue():
             if check_permission(st.session_state.user, "can_generate"):
                 if st.button(f"Generate SAR for {alert['alert_id']}", key=f"gen_{alert['alert_id']}"):
                     st.session_state.selected_alert = alert["alert_id"]
-                    st.session_state.page_override = "📝 Generate SAR"
+                    st.session_state.page_override = "Generate SAR"
                     st.rerun()
 
 
 # ==================== GENERATE SAR PAGE ====================
 def page_generate_sar():
-    st.header("📝 Generate SAR Narrative")
+    st.header("Generate SAR Narrative")
 
     if not check_permission(st.session_state.user, "can_generate"):
         st.warning("You do not have permission to generate SAR reports.")
@@ -175,8 +160,6 @@ def page_generate_sar():
 
     # Environment selection
     env = st.selectbox("Hosting Environment", list(HOSTING_ENVIRONMENTS.keys()), index=0)
-    env_info = HOSTING_ENVIRONMENTS[env]
-    st.info(f"**{env_info['description']}** — {env_info['constraints']}")
 
     # Load case data
     case = get_case_data(selected_alert_id)
@@ -185,7 +168,7 @@ def page_generate_sar():
         return
 
     # Show case overview
-    with st.expander("📊 Case Data Overview", expanded=False):
+    with st.expander("Case Data", expanded=False):
         tab1, tab2, tab3 = st.tabs(["Customer Profile", "Transactions", "Alert Details"])
 
         with tab1:
@@ -230,7 +213,19 @@ def page_generate_sar():
 
     # Generate button
     st.markdown("---")
-    if st.button("🚀 Generate SAR Narrative", type="primary", use_container_width=True):
+    st.markdown("""
+        <style>
+        div.stButton > button[kind="primary"] {
+            background-color: #030533;
+            border-color: #030533;
+        }
+        div.stButton > button[kind="primary"]:hover {
+            background-color: #244e78;
+            border-color: #244e78;
+        }
+        </style>
+    """, unsafe_allow_html=True)
+    if st.button("Generate SAR Narrative", type="primary", use_container_width=True):
         with st.spinner("Analyzing case data and generating narrative..."):
             # Create audit trail
             session_id = str(uuid.uuid4())
@@ -316,19 +311,33 @@ def page_generate_sar():
                 "audit_entries": audit.get_session_entries(),
             }
 
-        st.success(f"SAR Narrative generated successfully! SAR ID: **{sar_id}**")
-        st.info(f"Model used: **{gen_result['model']}** | Method: **{gen_result['method']}** | "
-                f"Narrative length: **{gen_result['narrative_length']}** characters")
+        st.success(f"SAR generated — ID: {sar_id}")
+
+        # RAG status
+        if gen_result.get("rag_augmented"):
+            st.success(
+                f"RAG active — {gen_result.get('rag_chunks', 0)} knowledge-base chunks retrieved.",
+            )
+        elif RAG_DEPENDENCIES_AVAILABLE and RAG_ENABLED:
+            st.warning(
+                "RAG enabled but no relevant context found for this case.",
+            )
+        else:
+            reason = "dependencies not installed" if not RAG_DEPENDENCIES_AVAILABLE else "disabled"
+            st.info(f"RAG inactive ({reason}).")
+
+        st.caption(f"Model: {gen_result['model']} | Method: {gen_result['method']} | "
+                   f"Length: {gen_result['narrative_length']} chars")
 
     # Display generated SAR
     if st.session_state.current_sar:
         sar = st.session_state.current_sar
 
         st.markdown("---")
-        st.subheader(f"📄 SAR Report: {sar['sar_id']}")
+        st.subheader(f"SAR Report: {sar['sar_id']}")
 
         # Analysis summary
-        with st.expander("🔍 Analysis Results", expanded=True):
+        with st.expander("Analysis Results", expanded=True):
             analysis = sar["analysis"]
 
             # Detected patterns
@@ -362,7 +371,7 @@ def page_generate_sar():
 
             col1, col2, col3 = st.columns(3)
             with col1:
-                if st.button("💾 Save Edits", use_container_width=True):
+                if st.button("Save Edits", use_container_width=True):
                     db = SessionLocal()
                     try:
                         report = db.query(SARReport).filter(
@@ -372,7 +381,7 @@ def page_generate_sar():
                             old_narrative = report.narrative
                             report.narrative = edited_narrative
                             report.edited_by = st.session_state.user["username"]
-                            report.edited_at = datetime.datetime.utcnow()
+                            report.edited_at = datetime.datetime.now(datetime.UTC)
                             report.version += 1
                             db.commit()
 
@@ -392,7 +401,7 @@ def page_generate_sar():
 
             with col2:
                 if check_permission(st.session_state.user, "can_approve"):
-                    if st.button("✅ Approve", type="primary", use_container_width=True):
+                    if st.button("Approve", type="primary", use_container_width=True):
                         db = SessionLocal()
                         try:
                             report = db.query(SARReport).filter(
@@ -401,7 +410,7 @@ def page_generate_sar():
                             if report:
                                 report.status = "Approved"
                                 report.approved_by = st.session_state.user["username"]
-                                report.approved_at = datetime.datetime.utcnow()
+                                report.approved_at = datetime.datetime.now(datetime.UTC)
                                 db.commit()
 
                                 audit = AuditTrail(user=st.session_state.user["username"])
@@ -416,7 +425,7 @@ def page_generate_sar():
 
             with col3:
                 if check_permission(st.session_state.user, "can_approve"):
-                    if st.button("❌ Reject", use_container_width=True):
+                    if st.button("Reject", use_container_width=True):
                         db = SessionLocal()
                         try:
                             report = db.query(SARReport).filter(
@@ -439,7 +448,7 @@ def page_generate_sar():
                          height=500, disabled=True)
 
         # Session audit trail
-        with st.expander("📊 Generation Audit Trail", expanded=False):
+        with st.expander("Generation Audit Trail", expanded=False):
             entries = sar.get("audit_entries", [])
             if entries:
                 for entry in entries:
@@ -460,7 +469,7 @@ def page_generate_sar():
 
 # ==================== SAR REPORTS PAGE ====================
 def page_sar_reports():
-    st.header("📑 SAR Reports")
+    st.header("SAR Reports")
 
     db = SessionLocal()
     try:
@@ -480,15 +489,9 @@ def page_sar_reports():
         st.markdown("---")
 
         for report in reports:
-            status_icons = {
-                "Draft": "📝", "Under Review": "🔍",
-                "Approved": "✅", "Filed": "📤", "Rejected": "❌"
-            }
-            icon = status_icons.get(report.status, "📄")
-
             with st.expander(
-                f"{icon} {report.sar_id} | {report.suspicious_activity_type or 'N/A'} | "
-                f"Status: {report.status} | {report.generated_at.strftime('%Y-%m-%d %H:%M') if report.generated_at else 'N/A'}"
+                f"{report.sar_id} | {report.suspicious_activity_type or 'N/A'} | "
+                f"{report.status} | {report.generated_at.strftime('%Y-%m-%d %H:%M') if report.generated_at else 'N/A'}"
             ):
                 col1, col2 = st.columns(2)
                 with col1:
@@ -532,7 +535,7 @@ def page_sar_reports():
 
 # ==================== AUDIT TRAIL PAGE ====================
 def page_audit_trail():
-    st.header("📊 Audit Trail")
+    st.header("Audit Trail")
 
     if not check_permission(st.session_state.user, "can_view_audit"):
         st.warning("You do not have permission to view the audit trail.")
@@ -580,15 +583,9 @@ def page_audit_trail():
 
     # Display entries
     for entry in entries:
-        cat_icons = {
-            "data_access": "🔐", "analysis": "🔬",
-            "generation": "⚙️", "edit": "✏️", "approval": "✅"
-        }
-        icon = cat_icons.get(entry.get("category", ""), "📋")
-
         with st.expander(
-            f"{icon} {entry['timestamp']} | {entry['action']} | "
-            f"by {entry['user']} | SAR: {entry.get('sar_id', 'N/A')}"
+            f"{entry['timestamp']} | {entry['action']} | "
+            f"{entry['user']} | SAR: {entry.get('sar_id', 'N/A')}"
         ):
             col1, col2 = st.columns(2)
             with col1:
@@ -613,12 +610,68 @@ def page_audit_trail():
 
 # ==================== SETTINGS PAGE ====================
 def page_settings():
-    st.header("⚙️ Settings")
+    st.header("Settings")
 
-    st.subheader("LLM Configuration")
+    # ---- RAG Pipeline ----
+    st.subheader("RAG Pipeline")
+    from config import RAG_ENABLED
+
+    if not RAG_DEPENDENCIES_AVAILABLE or get_rag_pipeline is None:
+        st.warning(
+            "RAG dependencies not installed. Run: pip install chromadb sentence-transformers"
+        )
+    else:
+        try:
+            rag = get_rag_pipeline()
+            rag_status = rag.get_status()
+
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("RAG Status", "Enabled" if rag_status["enabled"] else "Disabled")
+            col2.metric("Chunks Indexed", rag_status["chunks_indexed"])
+            col3.metric("KB Files", rag_status["knowledge_base_files"])
+            col4.metric("Index Ready", "Yes" if rag_status["ready"] else "No")
+
+            with st.expander("RAG Configuration Details"):
+                st.markdown(f"**Embedding Model:** `{rag_status['embedding_model']}`")
+                st.markdown(f"**Collection:** `{rag_status['collection_name']}`")
+                st.markdown(f"**Chunk Size:** {rag_status['chunk_size']} chars | "
+                            f"**Overlap:** {rag_status['chunk_overlap']} chars")
+                st.markdown(f"**Top-K Retrieval:** {rag_status['top_k']} chunks per query")
+                st.markdown(f"**Knowledge Base Dir:** `{rag_status['knowledge_base_dir']}`")
+                st.markdown(f"**ChromaDB Dir:** `{rag_status['chroma_persist_dir']}`")
+
+            col_a, col_b = st.columns(2)
+            with col_a:
+                if st.button("Rebuild RAG Index", use_container_width=True):
+                    with st.spinner("Rebuilding RAG index (loading, chunking, embedding)…"):
+                        result = rag.build_index(force=True)
+                    if result["status"] in ("rebuilt", "up_to_date"):
+                        st.success(f"RAG index rebuilt: **{result['chunks']}** chunks from "
+                                   f"**{result['files']}** files.")
+                    else:
+                        st.warning(f"RAG index status: {result['status']}")
+
+            with col_b:
+                if st.button("Test RAG Retrieval", use_container_width=True):
+                    test_query = "structuring transactions below reporting threshold"
+                    results = rag.retrieve(test_query, top_k=3)
+                    if results:
+                        st.success(f"Retrieved {len(results)} chunks for test query.")
+                        for i, r in enumerate(results, 1):
+                            st.markdown(f"**Chunk {i}** (Source: {r['source']}, "
+                                        f"Score: {r['score']:.3f})")
+                            st.text(r["text"][:300] + "…" if len(r["text"]) > 300 else r["text"])
+                    else:
+                        st.warning("No results returned. Try rebuilding the index.")
+
+        except Exception as e:
+            st.error(f"RAG Pipeline error: {str(e)}")
+
+    st.markdown("---")
+
+    st.subheader("LLM")
     from config import OLLAMA_BASE_URL, OLLAMA_MODEL
-    st.text(f"Ollama URL: {OLLAMA_BASE_URL}")
-    st.text(f"Ollama Model: {OLLAMA_MODEL}")
+    st.text(f"Endpoint: {OLLAMA_BASE_URL} | Model: {OLLAMA_MODEL}")
 
     # Test Ollama connection
     if st.button("Test Ollama Connection"):
@@ -634,13 +687,6 @@ def page_settings():
             st.warning(f"Cannot connect to Ollama: {str(e)}. Template fallback will be used.")
 
     st.markdown("---")
-    st.subheader("Hosting Environments")
-    for env_name, env_info in HOSTING_ENVIRONMENTS.items():
-        with st.expander(f"{env_name}: {env_info['description']}"):
-            st.markdown(f"**Data Residency:** {env_info['data_residency']}")
-            st.markdown(f"**Constraints:** {env_info['constraints']}")
-
-    st.markdown("---")
     st.subheader("Database")
     db = SessionLocal()
     try:
@@ -653,12 +699,6 @@ def page_settings():
         col5.metric("Audit Logs", db.query(AuditLog).count())
     finally:
         db.close()
-
-    st.markdown("---")
-    st.subheader("Role Permissions")
-    from config import ROLES
-    role_df = pd.DataFrame(ROLES).T
-    st.dataframe(role_df, use_container_width=True)
 
 
 # ==================== MAIN APP ====================
@@ -674,15 +714,15 @@ def main():
         page = st.session_state.page_override
         del st.session_state.page_override
 
-    if page == "📋 Alert Queue":
+    if page == "Alert Queue":
         page_alert_queue()
-    elif page == "📝 Generate SAR":
+    elif page == "Generate SAR":
         page_generate_sar()
-    elif page == "📑 SAR Reports":
+    elif page == "SAR Reports":
         page_sar_reports()
-    elif page == "📊 Audit Trail":
+    elif page == "Audit Trail":
         page_audit_trail()
-    elif page == "⚙️ Settings":
+    elif page == "Settings":
         page_settings()
 
 

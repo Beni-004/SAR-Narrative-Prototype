@@ -22,7 +22,7 @@ class AuditTrail:
             reasoning: str = None, component: str = None):
         """Log an audit entry."""
         entry = AuditLog(
-            timestamp=datetime.datetime.utcnow(),
+            timestamp=datetime.datetime.now(datetime.UTC),
             sar_id=sar_id,
             alert_id=alert_id,
             user=self.user,

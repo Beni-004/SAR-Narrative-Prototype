@@ -11,6 +11,22 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")  # or mistral:7b
 # Fallback: set to True to use template-based generation when Ollama is unavailable
 USE_TEMPLATE_FALLBACK = True
 
+# --- RAG Configuration ---
+RAG_ENABLED = os.getenv("RAG_ENABLED", "true").lower() in ("true", "1", "yes")
+RAG_KNOWLEDGE_BASE_DIR = os.getenv(
+    "RAG_KNOWLEDGE_BASE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge_base"),
+)
+RAG_CHROMA_PERSIST_DIR = os.getenv(
+    "RAG_CHROMA_PERSIST_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chroma_db"),
+)
+RAG_COLLECTION_NAME = os.getenv("RAG_COLLECTION_NAME", "sar_knowledge_base")
+RAG_EMBEDDING_MODEL = os.getenv("RAG_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+RAG_CHUNK_SIZE = int(os.getenv("RAG_CHUNK_SIZE", "1000"))
+RAG_CHUNK_OVERLAP = int(os.getenv("RAG_CHUNK_OVERLAP", "200"))
+RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
+
 # --- Database ---
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///sar_generator.db")
 
